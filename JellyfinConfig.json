@@ -1,0 +1,32 @@
+{
+  "name": "Jellyfin (Local)",
+  "description": "Grayjay source for a self-hosted Jellyfin server. Configure your own server address before installing.",
+  "author": "Asarandor101",
+  "authorUrl": "https://github.com/Asarandor101",
+  "sourceUrl": "https://asarandor101.github.io/Grayjay-Jellyfin/JellyfinConfig.json",
+  "repositoryUrl": "https://github.com/Asarandor101/Grayjay-Jellyfin",
+  "scriptUrl": "./JellyfinScript.js",
+  "version": 8,
+  "iconUrl": "./JellyfinIcon.png",
+  "id": "b90eb605-50b0-4a8b-9fb8-8a755da10216",
+  "scriptSignature": "",
+  "scriptPublicKey": "",
+  "packages": [
+    "Http"
+  ],
+  "allowEval": false,
+  "allowUrls": [
+    "JELLYFIN_HOST"
+  ],
+  "authentication": {
+    "loginUrl": "http://JELLYFIN_HOST:JELLYFIN_PORT",
+    "domainHeadersToFind": {
+      "JELLYFIN_HOST": [
+        "authorization"
+      ]
+    },
+    "allowedDomains": [
+      "JELLYFIN_HOST"
+    ]
+  }
+}
