@@ -1,5 +1,5 @@
 /*
- * Jellyfin -> Grayjay experimental source, v8 template
+ * Jellyfin -> Grayjay experimental source, v13
  *
  * Changes from v6:
  * - Adds Jellyfin Primary images as Grayjay thumbnails.
@@ -35,8 +35,8 @@ source.getHome = function(continuationToken) {
     const data = apiJson(
         "/Users/" + enc(USER.Id) + "/Items" +
         "?Recursive=true" +
-        "&IncludeItemTypes=Movie,Episode" +
-        "&Fields=Overview,DateCreated,PremiereDate,RunTimeTicks,MediaSources,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags" +
+        "&IncludeItemTypes=Movie,Series,BoxSet" +
+        "&Fields=Overview,DateCreated,PremiereDate,RunTimeTicks,MediaSources,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags,ChildCount" +
         "&EnableImages=true" +
         "&ImageTypeLimit=1" +
         "&SortBy=DateCreated" +
@@ -45,25 +45,26 @@ source.getHome = function(continuationToken) {
         "&Limit=" + limit
     );
 
-    return toPager(data, start, limit);
+    return toMixedPager(data, start, limit);
 };
 
 source.search = function(query, type, order, filters) {
     ensureUser();
 
     const q = (query || "").trim();
+
     const data = apiJson(
         "/Users/" + enc(USER.Id) + "/Items" +
         "?Recursive=true" +
-        "&IncludeItemTypes=Movie,Episode" +
+        "&IncludeItemTypes=Movie,Series,BoxSet" +
         "&SearchTerm=" + enc(q) +
-        "&Fields=Overview,DateCreated,PremiereDate,RunTimeTicks,MediaSources,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags" +
+        "&Fields=Overview,DateCreated,PremiereDate,RunTimeTicks,MediaSources,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags,ChildCount" +
         "&EnableImages=true" +
         "&ImageTypeLimit=1" +
         "&Limit=80"
     );
 
-    return new ContentPager((data.Items || []).map(toPlatformVideo), false);
+    return new ContentPager((data.Items || []).map(toMixedContent), false);
 };
 
 source.isContentDetailsUrl = function(url) {
@@ -129,7 +130,7 @@ source.getContentDetails = function(url) {
 
 source.getSearchCapabilities = function() {
     return {
-        types: [Type.Feed.Videos],
+        types: [Type.Feed.Mixed],
         sorts: [],
         filters: []
     };
@@ -137,11 +138,197 @@ source.getSearchCapabilities = function() {
 
 source.getHomeCapabilities = function() {
     return {
-        types: [Type.Feed.Videos],
+        types: [Type.Feed.Mixed],
         sorts: [],
         filters: []
     };
 };
+
+
+/*
+ * v12 SERIES HANDLING
+ *
+ * Grayjay has a native remote-playlist flow. A Jellyfin series is exposed as
+ * one PlatformPlaylist item in Home/Search. Opening it is handled by
+ * source.isPlaylistUrl/source.getPlaylist, so Grayjay does not send the
+ * jellyfin:// URL to its browser.
+ *
+ * The first stable version returns all episodes ordered Season -> Episode.
+ * This is intentionally conservative. A true separate Seasons screen needs
+ * either nested playlist UI support or a small Grayjay UI extension, which we
+ * can add after this native playlist path is proven on your build.
+ */
+
+source.isPlaylistUrl = function(url) {
+    return /^jellyfin:\/\/(series|boxset)\/[A-Za-z0-9-]+$/.test(url || "");
+};
+
+source.getPlaylist = function(url) {
+    ensureUser();
+
+    const parsed = playlistRefFromUrl(url);
+    const itemId = parsed.id;
+
+    const container = apiJson(
+        "/Users/" + enc(USER.Id) + "/Items/" + enc(itemId) +
+        "?Fields=Overview,DateCreated,PremiereDate,ImageTags,ChildCount"
+    );
+
+    if (parsed.kind === "series") {
+        const data = apiJson(
+            "/Users/" + enc(USER.Id) + "/Items" +
+            "?Recursive=true" +
+            "&ParentId=" + enc(itemId) +
+            "&IncludeItemTypes=Episode" +
+            "&Fields=Overview,DateCreated,PremiereDate,RunTimeTicks,MediaSources,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags" +
+            "&EnableImages=true" +
+            "&ImageTypeLimit=1" +
+            "&SortBy=ParentIndexNumber,IndexNumber" +
+            "&SortOrder=Ascending" +
+            "&Limit=10000"
+        );
+
+        const episodes = (data.Items || []).map(toPlatformVideo);
+
+        return new PlatformPlaylistDetails({
+            id: platformId(itemId),
+            name: container.Name || "Jellyfin Series",
+            thumbnails: thumbnailsFor(container),
+            author: new PlatformAuthorLink(
+                platformId(itemId),
+                "Jellyfin",
+                SERVER,
+                primaryImageUrl(container, 256)
+            ),
+            uploadDate: dateSeconds(container.PremiereDate || container.DateCreated),
+            url: "jellyfin://series/" + itemId,
+            videoCount: episodes.length,
+            thumbnail: primaryImageUrl(container, 960),
+            contents: new ContentPager(episodes, false)
+        });
+    }
+
+    // Jellyfin BoxSet / Collection -> list its movies.
+    const data = apiJson(
+        "/Users/" + enc(USER.Id) + "/Items" +
+        "?Recursive=true" +
+        "&ParentId=" + enc(itemId) +
+        "&IncludeItemTypes=Movie" +
+        "&Fields=Overview,DateCreated,PremiereDate,RunTimeTicks,MediaSources,ImageTags" +
+        "&EnableImages=true" +
+        "&ImageTypeLimit=1" +
+        "&SortBy=SortName" +
+        "&SortOrder=Ascending" +
+        "&Limit=10000"
+    );
+
+    const movies = (data.Items || []).map(toPlatformVideo);
+
+    return new PlatformPlaylistDetails({
+        id: platformId(itemId),
+        name: container.Name || "Jellyfin Collection",
+        thumbnails: thumbnailsFor(container),
+        author: new PlatformAuthorLink(
+            platformId(itemId),
+            "Jellyfin",
+            SERVER,
+            primaryImageUrl(container, 256)
+        ),
+        uploadDate: dateSeconds(container.PremiereDate || container.DateCreated),
+        url: "jellyfin://boxset/" + itemId,
+        videoCount: movies.length,
+        thumbnail: primaryImageUrl(container, 960),
+        contents: new ContentPager(movies, false)
+    });
+};
+
+function toMixedPager(data, start, limit) {
+    const items = (data.Items || []).map(toMixedContent);
+    const total = data.TotalRecordCount || (start + items.length);
+    const hasMore = start + items.length < total;
+
+    return new ContentPager(
+        items,
+        hasMore,
+        hasMore ? String(start + limit) : null
+    );
+}
+
+function toMixedContent(item) {
+    if (item && item.Type === "Series")
+        return toSeriesPlaylist(item);
+
+    if (item && item.Type === "BoxSet")
+        return toBoxSetPlaylist(item);
+
+    return toPlatformVideo(item);
+}
+
+
+function toBoxSetPlaylist(item) {
+    const id = String(item && item.Id ? item.Id : "");
+
+    return new PlatformPlaylist({
+        id: platformId(id),
+        name: item && item.Name ? item.Name : "Jellyfin Collection",
+        thumbnails: thumbnailsFor(item),
+        author: new PlatformAuthorLink(
+            platformId(id),
+            "Jellyfin",
+            SERVER,
+            primaryImageUrl(item, 256)
+        ),
+        uploadDate: dateSeconds(item.PremiereDate || item.DateCreated),
+        url: "jellyfin://boxset/" + id,
+        videoCount: item && item.ChildCount ? item.ChildCount : 0,
+        thumbnail: primaryImageUrl(item, 960)
+    });
+}
+
+function toSeriesPlaylist(item) {
+    const id = String(item && item.Id ? item.Id : "");
+
+    return new PlatformPlaylist({
+        id: platformId(id),
+        name: item && item.Name ? item.Name : "Untitled Series",
+        thumbnails: thumbnailsFor(item),
+        author: new PlatformAuthorLink(
+            platformId(id),
+            "Jellyfin",
+            SERVER,
+            primaryImageUrl(item, 256)
+        ),
+        uploadDate: dateSeconds(item.PremiereDate || item.DateCreated),
+        url: "jellyfin://series/" + id,
+        videoCount: item && item.ChildCount ? item.ChildCount : 0,
+        thumbnail: primaryImageUrl(item, 960)
+    });
+}
+
+function playlistRefFromUrl(url) {
+    const m = /^jellyfin:\/\/(series|boxset)\/([A-Za-z0-9-]+)$/.exec(url || "");
+
+    if (!m)
+        throw new ScriptException("Invalid Jellyfin playlist URL.");
+
+    return {
+        kind: m[1],
+        id: m[2]
+    };
+}
+
+function primaryImageUrl(item, width) {
+    if (!item || !item.Id)
+        return "";
+
+    const tag = item.ImageTags && item.ImageTags.Primary
+        ? "&tag=" + enc(item.ImageTags.Primary)
+        : "";
+
+    return SERVER + "/Items/" + enc(item.Id) +
+        "/Images/Primary?maxWidth=" + (width || 960) +
+        "&quality=90" + tag;
+}
 
 function ensureUser() {
     if (!USER)
